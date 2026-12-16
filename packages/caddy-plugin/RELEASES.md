@@ -204,7 +204,7 @@ Defines the build configuration:
 GitHub Actions workflow that:
 
 - Triggers on `caddy-v*` tags
-- Sets up Go 1.25
+- Sets up Go 1.26
 - Runs GoReleaser
 - Uploads artifacts
 
