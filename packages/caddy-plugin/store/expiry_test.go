@@ -353,3 +353,91 @@ func TestFileStore_BackgroundCleanup(t *testing.T) {
 		t.Error("expired stream should have been removed from cache by cleanup")
 	}
 }
+
+// The last access time is not persisted, so a reopened store must not treat
+// it as the zero time: that made every stream with a TTL expire on restart.
+func TestFileStore_TTLSurvivesReopen(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "filestore-expiry-*")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	ttl := int64(3600)
+	{
+		store, err := NewFileStore(FileStoreConfig{DataDir: tmpDir})
+		if err != nil {
+			t.Fatalf("failed to create store: %v", err)
+		}
+		if _, _, err := store.Create("/ttl", CreateOptions{ContentType: "text/plain", TTLSeconds: &ttl}); err != nil {
+			t.Fatalf("Create failed: %v", err)
+		}
+		if _, err := store.Append("/ttl", []byte("hello"), AppendOptions{}); err != nil {
+			t.Fatalf("Append failed: %v", err)
+		}
+		store.Close()
+	}
+
+	store, err := NewFileStore(FileStoreConfig{DataDir: tmpDir})
+	if err != nil {
+		t.Fatalf("failed to reopen store: %v", err)
+	}
+	defer store.Close()
+
+	messages, _, err := store.Read("/ttl", ZeroOffset)
+	if err != nil {
+		t.Fatalf("Read after reopen failed: %v", err)
+	}
+	if len(messages) != 1 || string(messages[0].Data) != "hello" {
+		t.Fatalf("expected the message written before reopen, got %d messages", len(messages))
+	}
+
+	// A create-if-missing after a restart must keep the stream and its data.
+	if _, created, err := store.Create("/ttl", CreateOptions{ContentType: "text/plain", TTLSeconds: &ttl}); err != nil || created {
+		t.Fatalf("Create after reopen: created=%v err=%v, want the existing stream", created, err)
+	}
+	if _, err := store.Append("/ttl", []byte("world"), AppendOptions{}); err != nil {
+		t.Fatalf("Append after reopen failed: %v", err)
+	}
+	messages, _, err = store.Read("/ttl", ZeroOffset)
+	if err != nil || len(messages) != 2 {
+		t.Fatalf("expected 2 messages after reopen and append, got %d (err %v)", len(messages), err)
+	}
+}
+
+// A TTL still applies after a reopen: the idle window counts from the load.
+func TestFileStore_TTLExpiresAfterReopen(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "filestore-expiry-*")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	ttl := int64(1)
+	{
+		store, err := NewFileStore(FileStoreConfig{DataDir: tmpDir})
+		if err != nil {
+			t.Fatalf("failed to create store: %v", err)
+		}
+		if _, _, err := store.Create("/ttl", CreateOptions{ContentType: "text/plain", TTLSeconds: &ttl}); err != nil {
+			t.Fatalf("Create failed: %v", err)
+		}
+		store.Close()
+	}
+
+	store, err := NewFileStore(FileStoreConfig{DataDir: tmpDir})
+	if err != nil {
+		t.Fatalf("failed to reopen store: %v", err)
+	}
+	defer store.Close()
+
+	if _, err := store.Get("/ttl"); err != nil {
+		t.Fatalf("Get right after reopen failed: %v", err)
+	}
+
+	time.Sleep(1100 * time.Millisecond)
+
+	if _, err := store.Get("/ttl"); err != ErrStreamNotFound {
+		t.Errorf("expected ErrStreamNotFound after the TTL, got %v", err)
+	}
+}
