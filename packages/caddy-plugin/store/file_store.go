@@ -108,7 +108,12 @@ func NewFileStore(cfg FileStoreConfig) (*FileStore, error) {
 
 // loadCache loads all stream metadata into the cache
 func (s *FileStore) loadCache() error {
+	// bbolt does not store the last access time: saving it would put a write
+	// on every read. Left at the zero time, every stream with a TTL would be
+	// expired on restart, so the idle window restarts at load instead.
+	loadedAt := time.Now()
 	return s.metaStore.ForEach(func(meta *StreamMetadata, dirName string) error {
+		meta.LastAccessedAt = loadedAt
 		s.metaCache[meta.Path] = meta
 		s.dirCache[meta.Path] = dirName
 		return nil
