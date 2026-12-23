@@ -38,6 +38,7 @@ export async function* parseSSEStream(
   const reader = stream.getReader()
   const decoder = new TextDecoder()
   let buffer = ``
+  let skipLeadingLF = false
   let currentEvent: { type?: string; data: Array<string> } = { data: [] }
 
   try {
@@ -50,17 +51,18 @@ export async function* parseSSEStream(
       const { done, value } = await reader.read()
       if (done) break
 
-      buffer += decoder.decode(value, { stream: true })
+      let text = decoder.decode(value, { stream: true })
+      if (!text) continue
 
-      // Normalize line endings: CRLF → LF, lone CR → LF (per SSE spec)
-      buffer = buffer.replace(/\r\n/g, `\n`).replace(/\r/g, `\n`)
+      // A CR ends the line immediately. Only swallow the LF of a split CRLF.
+      if (skipLeadingLF && text.startsWith(`\n`)) text = text.slice(1)
+      skipLeadingLF = text.endsWith(`\r`)
 
-      // Process complete lines
-      const lines = buffer.split(`\n`)
-      // Keep the last incomplete line in the buffer
-      buffer = lines.pop() ?? ``
-
-      for (const line of lines) {
+      const lines = text.split(/\r\n?|\n/)
+      const tail = lines.pop() ?? ``
+      for (const part of lines) {
+        const line = buffer + part
+        buffer = ``
         if (line === ``) {
           // Empty line signals end of event
           if (currentEvent.type && currentEvent.data.length > 0) {
@@ -111,44 +113,9 @@ export async function* parseSSEStream(
         }
         // Ignore other fields (id, retry, comments)
       }
+      buffer += tail
     }
-
-    // Handle any remaining data
-    const remaining = decoder.decode()
-    if (remaining) {
-      buffer += remaining
-    }
-
-    // Process any final event
-    if (buffer && currentEvent.type && currentEvent.data.length > 0) {
-      const dataStr = currentEvent.data.join(`\n`)
-      if (currentEvent.type === `data`) {
-        yield { type: `data`, data: dataStr }
-      } else if (currentEvent.type === `control`) {
-        try {
-          const control = JSON.parse(dataStr) as {
-            streamNextOffset: Offset
-            streamCursor?: string
-            upToDate?: boolean
-            streamClosed?: boolean
-          }
-          yield {
-            type: `control`,
-            streamNextOffset: control.streamNextOffset,
-            streamCursor: control.streamCursor,
-            upToDate: control.upToDate,
-            streamClosed: control.streamClosed,
-          }
-        } catch (err) {
-          const preview =
-            dataStr.length > 100 ? dataStr.slice(0, 100) + `...` : dataStr
-          throw new DurableStreamError(
-            `Failed to parse SSE control event: ${err instanceof Error ? err.message : String(err)}. Data: ${preview}`,
-            `PARSE_ERROR`
-          )
-        }
-      }
-    }
+    // Only a blank line dispatches an event. Drop any pending data at EOF.
   } finally {
     reader.releaseLock()
   }
