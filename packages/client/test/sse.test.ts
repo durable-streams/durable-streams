@@ -187,6 +187,54 @@ data: {"streamNextOffset":"300"}
       })
     })
 
+    it(`treats split CRLF as one line ending even across empty reads`, async () => {
+      const stream = createChunkedSSEStream([
+        `event: data\r`,
+        ``,
+        `\ndata: first\r`,
+        `\ndata: second\r\n\r`,
+        `\nevent: control\r`,
+        `\ndata: {"streamNextOffset":"12"}\r\n\r\n`,
+      ])
+      const events = []
+      for await (const event of parseSSEStream(stream)) events.push(event)
+
+      expect(events).toEqual([
+        { type: `data`, data: `first\nsecond` },
+        { type: `control`, streamNextOffset: `12` },
+      ])
+    })
+
+    it(`dispatches a CR-only event without waiting for another read`, async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            new TextEncoder().encode(`event: data\rdata: ok\r\r`)
+          )
+        },
+      })
+      const events = parseSSEStream(stream)
+      expect(await events.next()).toEqual({
+        done: false,
+        value: { type: `data`, data: `ok` },
+      })
+      await events.return()
+      expect(stream.locked).toBe(false)
+    })
+
+    it.each([
+      `event: data\ndata: hello\ndata: wor`,
+      `event: control\ndata: {"streamNextOffset":"99"}\n: unfinished`,
+      `event: control\ndata: {\ndata: "streamNextOffset"`,
+    ])(`discards an unterminated event at EOF: %s`, async (tail) => {
+      const stream = createSSEStream(`event: data\ndata: ok\n\n${tail}`)
+      const events = []
+      for await (const event of parseSSEStream(stream)) events.push(event)
+
+      expect(events).toEqual([{ type: `data`, data: `ok` }])
+      expect(stream.locked).toBe(false)
+    })
+
     it(`should respect abort signal`, async () => {
       // Create a stream that delivers events in separate chunks with delay
       const abortController = new AbortController()
