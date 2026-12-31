@@ -10,11 +10,11 @@ import { syncBuiltinESMExports } from "node:module"
 import { afterEach, beforeEach, describe, expect, test } from "vitest"
 import {
   DurableStreamTestServer,
+  FileBackedStreamStore,
   decodeStreamPath,
   encodeStreamPath,
 } from "@durable-streams/server"
 import { decode, encode } from "./support/test-helpers"
-import type { FileBackedStreamStore } from "@durable-streams/server"
 
 // ============================================================================
 // Test fixture for file-backed server
@@ -480,7 +480,316 @@ describe(`Fork graph consistency`, () => {
   })
 })
 
+describe(`Failed write cleanup`, () => {
+  test.each([`initial-create`, `delete`, `evicted-delete`, `close`] as const)(
+    `cleans up an actual errored write stream during %s`,
+    async (cleanup) => {
+      const dir = path.join(dataDir, `failed-write`)
+      const store = new FileBackedStreamStore({
+        dataDir: dir,
+        maxFileHandles: 1,
+      })
+      const streamsDir = path.join(dir, `streams`)
+      const originalCreateWriteStream = fs.createWriteStream
+      const error = Object.assign(new Error(`Injected write error`), {
+        code: `EIO`,
+      })
+      let failedStream: fs.WriteStream | undefined
+      let closed = false
+      if (cleanup === `evicted-delete`) {
+        await store.create(`/failed`, { contentType: `text/plain` })
+        await store.create(`/other`, { contentType: `text/plain` })
+      }
+      // Use a real WriteStream and real open/close; fail the underlying
+      // write callback so Node drives its ordinary error/destroy lifecycle.
+      fs.createWriteStream = (filePath, options) => {
+        failedStream = originalCreateWriteStream(filePath, {
+          ...(typeof options === `string` ? { encoding: options } : options),
+          fs: {
+            open: fs.open,
+            close: fs.close,
+            write: (
+              _fd: number,
+              buffer: Buffer,
+              _offset: number,
+              _length: number,
+              _position: number | null,
+              callback: (
+                err: NodeJS.ErrnoException | null,
+                bytesWritten: number,
+                buffer: Buffer
+              ) => void
+            ) => queueMicrotask(() => callback(error, 0, buffer)),
+          },
+        })
+        return failedStream
+      }
+      syncBuiltinESMExports()
+
+      try {
+        try {
+          if (cleanup === `initial-create`) {
+            await expect(
+              store.create(`/failed`, {
+                contentType: `text/plain`,
+                initialData: encode(`first`),
+              })
+            ).rejects.toBe(error)
+          } else {
+            if (cleanup !== `evicted-delete`) {
+              await store.create(`/failed`, { contentType: `text/plain` })
+            }
+            const offset = store.getCurrentOffset(`/failed`)
+            await expect(store.append(`/failed`, encode(`first`))).rejects.toBe(
+              error
+            )
+            expect(store.getCurrentOffset(`/failed`)).toBe(offset)
+          }
+        } finally {
+          fs.createWriteStream = originalCreateWriteStream
+          syncBuiltinESMExports()
+        }
+
+        if (cleanup === `initial-create`) {
+          expect(store.has(`/failed`)).toBe(false)
+          expect(fs.readdirSync(streamsDir)).toHaveLength(0)
+          expect(failedStream?.closed).toBe(true)
+          await store.create(`/failed`, {
+            contentType: `text/plain`,
+            initialData: encode(`retry`),
+          })
+          expect(decode(store.read(`/failed`).messages[0]!.data)).toBe(`retry`)
+        } else if (cleanup === `delete` || cleanup === `evicted-delete`) {
+          store.delete(`/failed`)
+          expect(store.has(`/failed`)).toBe(false)
+          await expect
+            .poll(() => fs.readdirSync(streamsDir))
+            .toHaveLength(cleanup === `evicted-delete` ? 1 : 0)
+          expect(failedStream?.closed).toBe(true)
+        }
+
+        await store.close()
+        closed = true
+        expect(failedStream?.closed).toBe(true)
+        if (cleanup === `close`) {
+          const reopened = new FileBackedStreamStore({ dataDir: dir })
+          try {
+            expect(reopened.has(`/failed`)).toBe(true)
+            expect(reopened.read(`/failed`).messages).toHaveLength(0)
+          } finally {
+            await reopened.close()
+          }
+        }
+      } finally {
+        if (!closed) await store.close().catch(() => {})
+      }
+    }
+  )
+})
+
 describe(`Concurrent appends`, () => {
+  test(`persists concurrent HTTP appends to more streams than the file handle pool holds`, async () => {
+    const paths = Array.from({ length: 150 }, (_, i) => `/pool/${i}`)
+    const headers = { "content-type": `application/json` }
+    for (const streamPath of paths) {
+      const created = await fetch(server.url + streamPath, {
+        method: `PUT`,
+        headers,
+      })
+      expect(created.ok).toBe(true)
+      await created.body?.cancel()
+    }
+
+    const responses = await Promise.all(
+      paths.map((streamPath, i) =>
+        fetch(server.url + streamPath, {
+          method: `POST`,
+          headers,
+          body: JSON.stringify([{ n: i }]),
+        })
+      )
+    )
+    expect(responses.map((response) => response.status)).toEqual(
+      paths.map(() => 204)
+    )
+    const offsets = responses.map((response) =>
+      response.headers.get(`stream-next-offset`)
+    )
+    expect(offsets.every((offset) => offset !== null)).toBe(true)
+    const check = async () => {
+      for (const [i, streamPath] of paths.entries()) {
+        const response = await fetch(server.url + streamPath + `?offset=-1`)
+        expect(response.status).toBe(200)
+        expect(await response.json()).toEqual([{ n: i }])
+        expect(response.headers.get(`stream-next-offset`)).toBe(offsets[i])
+      }
+    }
+    await check()
+
+    // Read from the real persisted log and metadata after reopening.
+    await server.stop()
+    server = new DurableStreamTestServer({ dataDir, port: 0 })
+    await server.start()
+    await check()
+  }, 30_000)
+
+  test(`commits every concurrent append even with a single cached handle`, async () => {
+    const store = new FileBackedStreamStore({
+      dataDir: path.join(dataDir, `single-handle`),
+      maxFileHandles: 1,
+    })
+    const paths = [`/first`, `/second`, `/third`, `/fourth`]
+    try {
+      for (const streamPath of paths) {
+        await store.create(streamPath, { contentType: `text/plain` })
+      }
+      // No mocked I/O. All four appends start together, so some descriptors
+      // necessarily leave the one-entry cache before their write completes.
+      const results = await Promise.allSettled(
+        paths.map((streamPath) => store.append(streamPath, encode(streamPath)))
+      )
+      expect(results.map((result) => result.status)).toEqual(
+        paths.map(() => `fulfilled`)
+      )
+      for (const streamPath of paths) {
+        const { messages } = store.read(streamPath)
+        expect(messages.map((message) => decode(message.data))).toEqual([
+          streamPath,
+        ])
+        expect(store.getCurrentOffset(streamPath)).toBe(messages[0]!.offset)
+      }
+    } finally {
+      await store.close()
+    }
+  })
+
+  test.each([
+    { failSync: false, deletePending: false },
+    { failSync: true, deletePending: false },
+    { failSync: true, deletePending: true },
+  ])(
+    `does not close an evicted descriptor while its append is still syncing (sync failure: $failSync, delete pending: $deletePending)`,
+    async ({ failSync, deletePending }) => {
+      const store = new FileBackedStreamStore({
+        dataDir: path.join(dataDir, `small-pool`),
+        maxFileHandles: 1,
+      })
+      await store.create(`/first`, { contentType: `text/plain` })
+      await store.create(`/second`, { contentType: `text/plain` })
+      const initialOffset = store.getCurrentOffset(`/first`)
+
+      // Delay the first sync to force eviction during that operation.
+      // The success control ultimately uses the real sync syscall; the
+      // failure control verifies a rejected sync releases the descriptor.
+      const originalFdatasync = fs.fdatasync
+      const originalUnlink = fs.promises.unlink
+      let firstFile: string | undefined
+      let unlinkStarted = false
+      let releaseSync: (() => void) | undefined
+      let entered!: (fd: number) => void
+      const syncing = new Promise<number>((resolve) => {
+        entered = resolve
+      })
+      const delayedFdatasync = (fd: number, callback: fs.NoParamCallback) => {
+        if (releaseSync) {
+          originalFdatasync(fd, callback)
+          return
+        }
+        let released = false
+        releaseSync = () => {
+          if (released) return
+          released = true
+          if (failSync) {
+            callback(
+              Object.assign(new Error(`Injected sync failure`), { code: `EIO` })
+            )
+          } else {
+            originalFdatasync(fd, callback)
+          }
+        }
+        entered(fd)
+      }
+      // Preserve the original function's promisify metadata/type as well as
+      // the callback interface when replacing this built-in for the test.
+      fs.fdatasync = Object.assign(delayedFdatasync, originalFdatasync)
+      syncBuiltinESMExports()
+
+      const first = store.append(`/first`, encode(`one`))
+      // Observe early failure while another assertion is running.
+      void first.catch(() => {})
+      let fd!: number
+      let before!: fs.Stats
+      try {
+        fd = await syncing
+        before = fs.fstatSync(fd)
+        const second = await store.append(`/second`, encode(`two`))
+        expect(second).not.toBeNull()
+
+        // The open descriptor must still name the same file, not an fd
+        // recycled by another append.
+        const after = fs.fstatSync(fd)
+        expect([after.dev, after.ino]).toEqual([before.dev, before.ino])
+        if (deletePending) {
+          const streamsDir = path.join(dataDir, `small-pool`, `streams`)
+          firstFile = fs
+            .readdirSync(streamsDir)
+            .map((name) => path.join(streamsDir, name))
+            .find((file) => {
+              const stat = fs.statSync(file)
+              return stat.dev === before.dev && stat.ino === before.ino
+            })
+          expect(firstFile).toBeDefined()
+          fs.promises.unlink = (file) => {
+            if (file === firstFile) unlinkStarted = true
+            return originalUnlink(file)
+          }
+          store.delete(`/first`)
+          await new Promise<void>((resolve) => setImmediate(resolve))
+          // Deleting a stream whose only handle is retired must still wait
+          // for its sync to settle before unlinking that generation.
+          expect(unlinkStarted).toBe(false)
+          expect(fs.existsSync(firstFile!)).toBe(true)
+        }
+        releaseSync!()
+        if (failSync) {
+          await expect(first).rejects.toThrow(`Injected sync failure`)
+          if (deletePending) {
+            expect(store.has(`/first`)).toBe(false)
+            await expect.poll(() => fs.existsSync(firstFile!)).toBe(false)
+            expect(unlinkStarted).toBe(true)
+          } else {
+            expect(store.getCurrentOffset(`/first`)).toBe(initialOffset)
+          }
+        } else {
+          expect(await first).not.toBeNull()
+          expect(decode(store.read(`/first`).messages[0]!.data)).toBe(`one`)
+        }
+        expect(decode(store.read(`/second`).messages[0]!.data)).toBe(`two`)
+      } finally {
+        releaseSync?.()
+        await Promise.allSettled([first])
+        fs.fdatasync = originalFdatasync
+        fs.promises.unlink = originalUnlink
+        syncBuiltinESMExports()
+        await store.close()
+      }
+      // The evicted descriptor is not leaked, whether the sync succeeded or
+      // failed. Allow another file to have reused its numeric descriptor.
+      let afterClose: fs.Stats | undefined
+      try {
+        afterClose = fs.fstatSync(fd)
+      } catch (err) {
+        expect((err as NodeJS.ErrnoException).code).toBe(`EBADF`)
+      }
+      if (afterClose) {
+        expect([afterClose.dev, afterClose.ino]).not.toEqual([
+          before.dev,
+          before.ino,
+        ])
+      }
+    }
+  )
+
   test(`currentOffset stays in sync with file under concurrent appends to the same stream`, async () => {
     // Regression test: without per-stream serialization in append(), two
     // concurrent appends can both read the same starting currentOffset,
