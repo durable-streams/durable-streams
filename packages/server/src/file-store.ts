@@ -110,6 +110,8 @@ interface StreamMetadata {
  */
 interface PooledHandle {
   stream: fs.WriteStream
+  /** Operations borrowing this descriptor, including writes and their syncs. */
+  pending: Set<Promise<unknown>>
   /**
    * Coalesced fsync leader. When set and `scheduled` is true, new fsync callers
    * piggyback on this batch; when `scheduled` is false the batch has already
@@ -123,43 +125,69 @@ interface PooledHandle {
 
 class FileHandlePool {
   private cache: SieveCache<string, PooledHandle>
+  private closing = new Map<string, Set<Promise<void>>>()
 
   constructor(maxSize: number) {
     this.cache = new SieveCache<string, PooledHandle>(maxSize, {
-      evictHook: (_key: string, handle: PooledHandle) => {
-        // Close the handle when evicted (sync version - fire and forget)
-        this.closeHandle(handle).catch((err: Error) => {
+      evictHook: (filePath: string, handle: PooledHandle) => {
+        // Eviction retires the handle but must not close it while a borrower
+        // still needs its descriptor.
+        this.retireHandle(filePath, handle).catch((err: Error) => {
           serverLog.error(`[FileHandlePool] Error closing evicted handle:`, err)
         })
       },
     })
   }
 
-  getWriteStream(filePath: string): fs.WriteStream {
+  private getHandle(filePath: string): PooledHandle {
     let handle = this.cache.get(filePath)
 
     if (!handle) {
       const stream = fs.createWriteStream(filePath, { flags: `a` })
-      handle = { stream, syncLeader: null }
+      // The write/open callbacks report errors to borrowers. Keep an error
+      // listener even on handles reopened by append (without eager open),
+      // so a failed WriteStream can also retire without an unhandled event.
+      stream.on(`error`, (err: Error) => {
+        serverLog.error(`[FileHandlePool] Write stream error:`, err)
+      })
+      handle = { stream, pending: new Set(), syncLeader: null }
       this.cache.set(filePath, handle)
     }
 
-    return handle.stream
+    return handle
+  }
+
+  /**
+   * Borrow one descriptor for the lifetime of an operation. In particular an
+   * append must sync the handle it wrote through, even if the cache evicts it
+   * between the write callback and fdatasync.
+   */
+  withWriteStream<T>(
+    filePath: string,
+    use: (stream: fs.WriteStream, sync: () => Promise<void>) => Promise<T>
+  ): Promise<T> {
+    const handle = this.getHandle(filePath)
+    const pending = use(handle.stream, () => this.fsyncHandle(handle))
+    handle.pending.add(pending)
+    const release = () => handle.pending.delete(pending)
+    void pending.then(release, release)
+    return pending
   }
 
   /**
    * Open a write stream eagerly so the first write does not pay the lazy
    * `open()` stall. Resolves once the underlying fd is ready.
    */
-  async openWriteStream(filePath: string): Promise<fs.WriteStream> {
-    const stream = this.getWriteStream(filePath)
-    const fd = (stream as unknown as { fd: number | null }).fd
-    if (typeof fd === `number`) return stream
-    await new Promise<void>((resolve, reject) => {
-      stream.once(`open`, () => resolve())
-      stream.once(`error`, (err) => reject(err))
+  openWriteStream(filePath: string): Promise<fs.WriteStream> {
+    return this.withWriteStream(filePath, async (stream) => {
+      const fd = (stream as unknown as { fd: number | null }).fd
+      if (typeof fd === `number`) return stream
+      await new Promise<void>((resolve, reject) => {
+        stream.once(`open`, () => resolve())
+        stream.once(`error`, (err) => reject(err))
+      })
+      return stream
     })
-    return stream
   }
 
   /**
@@ -170,16 +198,7 @@ class FileHandlePool {
    * may have landed after the in-flight syscall started). This preserves
    * durability without adding scheduling latency.
    */
-  fsyncFile(filePath: string): Promise<void> {
-    const handle = this.cache.get(filePath)
-    if (!handle) {
-      return Promise.reject(
-        new Error(
-          `[FileHandlePool] Cannot fsync: handle not found for ${filePath}`
-        )
-      )
-    }
-
+  private fsyncHandle(handle: PooledHandle): Promise<void> {
     const existing = handle.syncLeader
     if (existing && existing.scheduled) {
       return existing.promise
@@ -217,31 +236,62 @@ class FileHandlePool {
   }
 
   async closeAll(): Promise<void> {
-    const promises: Array<Promise<void>> = []
-    for (const [_key, handle] of this.cache.entries()) {
-      promises.push(this.closeHandle(handle))
+    for (const [filePath, handle] of this.cache.entries()) {
+      this.retireHandle(filePath, handle)
     }
-
-    await Promise.all(promises)
     this.cache.clear()
+    await this.waitForCloses(
+      [...this.closing.values()].flatMap((tasks) => [...tasks])
+    )
   }
 
   /**
-   * Close a specific file handle if it exists in the cache.
+   * Close all handles for this file, including ones evicted while in use.
    * Useful for cleanup before deleting files.
    */
   async closeFileHandle(filePath: string): Promise<void> {
     const handle = this.cache.get(filePath)
     if (handle) {
-      await this.closeHandle(handle)
       this.cache.delete(filePath)
+      this.retireHandle(filePath, handle)
     }
+    await this.waitForCloses(this.closing.get(filePath) ?? [])
+  }
+
+  private async waitForCloses(tasks: Iterable<Promise<void>>): Promise<void> {
+    const results = await Promise.allSettled(tasks)
+    const failed = results.find((result) => result.status === `rejected`)
+    if (failed) throw failed.reason
+  }
+
+  private retireHandle(filePath: string, handle: PooledHandle): Promise<void> {
+    const closing = this.closeHandle(handle)
+    let tasks = this.closing.get(filePath)
+    if (!tasks) {
+      tasks = new Set()
+      this.closing.set(filePath, tasks)
+    }
+    tasks.add(closing)
+    const release = () => {
+      tasks.delete(closing)
+      if (tasks.size === 0) this.closing.delete(filePath)
+    }
+    void closing.then(release, release)
+    return closing
   }
 
   private async closeHandle(handle: PooledHandle): Promise<void> {
-    // Close the stream (data is already fsynced on each append)
-    return new Promise<void>((resolve) => {
-      handle.stream.end(() => resolve())
+    // A retired handle cannot gain new borrowers. Wait for all existing
+    // operations to settle, even if a write or sync failed, then close the fd.
+    await Promise.allSettled(handle.pending)
+    const stream = handle.stream
+    // A write/open failure is already reported by its operation. Do not
+    // rethrow that historical error during cleanup (which would skip unlink
+    // or database close). A destroyed stream may still be closing its fd.
+    if (stream.closed) return
+    await new Promise<void>((resolve) => {
+      stream.once(`close`, resolve)
+      if (!stream.destroyed) stream.end()
     })
   }
 }
@@ -760,8 +810,11 @@ export class FileBackedStreamStore {
    * All data is already fsynced on each append, so no final flush needed.
    */
   async close(): Promise<void> {
-    await this.fileHandlePool.closeAll()
-    await this.db.close()
+    try {
+      await this.fileHandlePool.closeAll()
+    } finally {
+      await this.db.close()
+    }
   }
 
   // ============================================================================
@@ -1330,37 +1383,40 @@ export class FileBackedStreamStore {
 
     const tAppendStart = performance.now()
 
-    // Get write stream from pool
-    const stream = this.fileHandlePool.getWriteStream(segmentPath)
+    const { message, tAfterWrite } = await this.fileHandlePool.withWriteStream(
+      segmentPath,
+      async (stream, sync) => {
+        // 1. Write message with framing: [4 bytes length][data][\n]
+        //    Combine into single buffer for single syscall, and wait for write
+        //    to be flushed to kernel before calling fsync
+        const lengthBuf = Buffer.allocUnsafe(4)
+        lengthBuf.writeUInt32BE(processedData.length, 0)
+        const frameBuf = Buffer.concat([
+          lengthBuf,
+          processedData,
+          Buffer.from(`\n`),
+        ])
+        await new Promise<void>((resolve, reject) => {
+          stream.write(frameBuf, (err) => {
+            if (err) reject(err)
+            else resolve()
+          })
+        })
 
-    // 1. Write message with framing: [4 bytes length][data][\n]
-    //    Combine into single buffer for single syscall, and wait for write
-    //    to be flushed to kernel before calling fsync
-    const lengthBuf = Buffer.allocUnsafe(4)
-    lengthBuf.writeUInt32BE(processedData.length, 0)
-    const frameBuf = Buffer.concat([
-      lengthBuf,
-      processedData,
-      Buffer.from(`\n`),
-    ])
-    await new Promise<void>((resolve, reject) => {
-      stream.write(frameBuf, (err) => {
-        if (err) reject(err)
-        else resolve()
-      })
-    })
+        const writtenAt = performance.now()
 
-    const tAfterWrite = performance.now()
+        // 2. Create message object for return value
+        const writtenMessage: StreamMessage = {
+          data: processedData,
+          offset: newOffset,
+          timestamp: Date.now(),
+        }
 
-    // 2. Create message object for return value
-    const message: StreamMessage = {
-      data: processedData,
-      offset: newOffset,
-      timestamp: Date.now(),
-    }
-
-    // 3. Flush to disk (blocks here until durable)
-    await this.fileHandlePool.fsyncFile(segmentPath)
+        // 3. Flush to disk (blocks here until durable)
+        await sync()
+        return { message: writtenMessage, tAfterWrite: writtenAt }
+      }
+    )
 
     const tAfterFsync = performance.now()
 
